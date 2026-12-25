@@ -1,16 +1,20 @@
 """render.py のレイアウト計算に関するテスト(実機フォント非依存)。"""
+import base64
 import io
 
 from PIL import Image, ImageDraw, ImageFont
 
 from render import (
+    BOTTOM_ZONE_Y0,
     HEIGHT,
     JAPAN_OUTLINE,
     WIDTH,
     MapProjector,
     build_past_line_text,
     draw_centered_lines,
+    image_to_base64_png,
     images_equal,
+    render_image,
     truncate_to_width,
 )
 
@@ -166,3 +170,46 @@ def test_images_equal_false_for_truncated_png_body():
     valid_png = _png_bytes(_solid_image(0))
     truncated_png = valid_png[: len(valid_png) // 2]
     assert images_equal(img_a, truncated_png) is False
+
+
+def _row(**changed):
+    row = {"time": "07/11 12:34", "anm": "浦河沖", "mag": "5.2", "maxi": "5+",
+           "coord": (42.1, 142.8), "depth": "10"}
+    return {**row, **changed}
+
+
+def _bottom(img):
+    return img.crop((0, BOTTOM_ZONE_Y0, WIDTH, HEIGHT)).convert("L").getextrema()
+
+
+def test_render_image_is_monochrome_display_size():
+    img = render_image([_row()])
+
+    assert (img.mode, img.size) == ("1", (296, 152))
+
+
+def test_render_image_marks_only_latest_epicenter():
+    two_rows = render_image([_row(), _row()])
+
+    assert render_image([_row(coord=None), _row()]).tobytes() != two_rows.tobytes()
+    assert render_image([_row(), _row(coord=None)]).tobytes() == two_rows.tobytes()
+
+
+def test_render_image_draws_past_rows_in_bottom_zone():
+    assert _bottom(render_image([_row()])) == (255, 255)
+    assert _bottom(render_image([_row(), _row()])) == (0, 255)
+
+
+def test_rendered_image_roundtrips_through_base64_png():
+    """デバイスから取得した画像との一致判定が成立することを実画像で確認する。"""
+    img = render_image([_row()])
+    other = render_image([_row(anm="日向灘")])
+
+    assert images_equal(img, base64.b64decode(image_to_base64_png(img))) is True
+    assert images_equal(img, base64.b64decode(image_to_base64_png(other))) is False
+
+
+def test_truncate_to_width_returns_ellipsis_when_nothing_fits():
+    draw = ImageDraw.Draw(Image.new("1", (10, 10)))
+
+    assert truncate_to_width(draw, "ABC", ImageFont.load_default(), max_width=0) == "…"

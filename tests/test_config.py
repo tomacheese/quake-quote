@@ -1,80 +1,55 @@
 """config.py の環境変数読み込みに関するテスト。"""
 import pytest
 
-from config import ConfigError, load_config
+from config import Config, ConfigError, load_config
 
 
-def test_load_config_raises_when_token_missing(monkeypatch):
-    """DOT_APP_API_TOKEN が未設定なら ConfigError を送出する。"""
-    monkeypatch.setenv("DOT_DEVICE_ID", "dummy-device-id")
-    monkeypatch.delenv("DOT_APP_API_TOKEN", raising=False)
-    with pytest.raises(ConfigError):
-        load_config()
-
-
-def test_load_config_raises_when_device_id_missing(monkeypatch):
-    """DOT_DEVICE_ID が未設定なら ConfigError を送出する。"""
-    monkeypatch.setenv("DOT_APP_API_TOKEN", "dummy-token")
-    monkeypatch.delenv("DOT_DEVICE_ID", raising=False)
-    with pytest.raises(ConfigError):
-        load_config()
-
-
-def test_load_config_uses_defaults(monkeypatch):
-    """任意項目を省略した場合は既定値が使われる。"""
+@pytest.fixture(autouse=True)
+def env(monkeypatch):
     monkeypatch.setenv("DOT_APP_API_TOKEN", "dummy-token")
     monkeypatch.setenv("DOT_DEVICE_ID", "dummy-device-id")
     monkeypatch.delenv("MIN_PUSH_INTERVAL_SEC", raising=False)
     monkeypatch.delenv("EARTHQUAKE_ENTRY_COUNT", raising=False)
 
+
+@pytest.mark.parametrize("name", ["DOT_APP_API_TOKEN", "DOT_DEVICE_ID"])
+def test_load_config_requires_setting(monkeypatch, name):
+    monkeypatch.delenv(name)
+
+    with pytest.raises(ConfigError) as error:
+        load_config()
+
+    assert str(error.value) == f"{name} が設定されていません。"
+
+
+def test_load_config_uses_defaults():
+    assert load_config() == Config("dummy-token", "dummy-device-id", 30, 3)
+
+
+@pytest.mark.parametrize(("interval", "count"), [("60", "5"), ("0", "1")])
+def test_load_config_reads_overrides_down_to_minimum(monkeypatch, interval, count):
+    monkeypatch.setenv("MIN_PUSH_INTERVAL_SEC", interval)
+    monkeypatch.setenv("EARTHQUAKE_ENTRY_COUNT", count)
+
     config = load_config()
 
-    assert config.api_token == "dummy-token"
-    assert config.device_id == "dummy-device-id"
-    assert config.min_push_interval_sec == 30
-    assert config.entry_count == 3
-
-
-def test_load_config_reads_overrides(monkeypatch):
-    """環境変数を指定した場合はその値が使われる。"""
-    monkeypatch.setenv("DOT_APP_API_TOKEN", "dummy-token")
-    monkeypatch.setenv("DOT_DEVICE_ID", "ABCDEF")
-    monkeypatch.setenv("MIN_PUSH_INTERVAL_SEC", "60")
-    monkeypatch.setenv("EARTHQUAKE_ENTRY_COUNT", "5")
-
-    config = load_config()
-
-    assert config.device_id == "ABCDEF"
-    assert config.min_push_interval_sec == 60
-    assert config.entry_count == 5
+    assert (config.min_push_interval_sec, config.entry_count) == (int(interval), int(count))
 
 
 @pytest.mark.parametrize(
-    ("name", "value"),
+    ("name", "value", "message"),
     [
-        ("EARTHQUAKE_ENTRY_COUNT", "0"),
-        ("EARTHQUAKE_ENTRY_COUNT", "-1"),
-        ("EARTHQUAKE_ENTRY_COUNT", "abc"),
-        ("MIN_PUSH_INTERVAL_SEC", "-1"),
-        ("MIN_PUSH_INTERVAL_SEC", "abc"),
+        ("EARTHQUAKE_ENTRY_COUNT", "0", "EARTHQUAKE_ENTRY_COUNT must be >= 1."),
+        ("EARTHQUAKE_ENTRY_COUNT", "-1", "EARTHQUAKE_ENTRY_COUNT must be >= 1."),
+        ("EARTHQUAKE_ENTRY_COUNT", "abc", "EARTHQUAKE_ENTRY_COUNT must be an integer >= 1."),
+        ("MIN_PUSH_INTERVAL_SEC", "-1", "MIN_PUSH_INTERVAL_SEC must be >= 0."),
+        ("MIN_PUSH_INTERVAL_SEC", "abc", "MIN_PUSH_INTERVAL_SEC must be an integer >= 0."),
     ],
 )
-def test_load_config_rejects_invalid_numbers(monkeypatch, name, value):
-    monkeypatch.setenv("DOT_APP_API_TOKEN", "dummy-token")
-    monkeypatch.setenv("DOT_DEVICE_ID", "dummy-device-id")
+def test_load_config_rejects_invalid_numbers(monkeypatch, name, value, message):
     monkeypatch.setenv(name, value)
 
-    with pytest.raises(ConfigError, match=name):
+    with pytest.raises(ConfigError) as error:
         load_config()
 
-
-def test_load_config_accepts_minimum_values(monkeypatch):
-    monkeypatch.setenv("DOT_APP_API_TOKEN", "dummy-token")
-    monkeypatch.setenv("DOT_DEVICE_ID", "dummy-device-id")
-    monkeypatch.setenv("EARTHQUAKE_ENTRY_COUNT", "1")
-    monkeypatch.setenv("MIN_PUSH_INTERVAL_SEC", "0")
-
-    config = load_config()
-
-    assert config.entry_count == 1
-    assert config.min_push_interval_sec == 0
+    assert str(error.value) == message
