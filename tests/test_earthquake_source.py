@@ -1,15 +1,16 @@
-"""earthquake_source.py の純粋関数(ネットワーク非依存部分)のテスト。"""
+"""earthquake_source.py のテスト(ネットワークはスタブに置き換える)。"""
 import asyncio
 import json
-import logging
 
 import pytest
+import requests
+import websockets.exceptions
 
 import earthquake_source
 from earthquake_source import (
     EarthquakeStream,
     NormalizationError,
-    format_depth,
+    fetch_seed_earthquakes,
     format_max_scale,
     next_backoff_seconds,
     normalize_p2pquake_message,
@@ -18,265 +19,217 @@ from earthquake_source import (
 )
 
 
-def test_parse_jma_coordinate_extracts_lat_lon():
-    """JMAのcodフィールドから緯度・経度を取り出せる。"""
-    assert parse_jma_coordinate("+37.3+139.1+0/") == (37.3, 139.1)
+@pytest.mark.parametrize(
+    ("cod", "coord", "depth"),
+    [
+        ("+37.3+139.1-10000/", (37.3, 139.1), 10),
+        ("+37.3+139.1+0/", (37.3, 139.1), 0),
+        ("-5.5-120.0-600000/", (-5.5, -120.0), 600),
+        ("+37.3+139.1/", (37.3, 139.1), None),
+        ("", None, None),
+    ],
+)
+def test_parse_jma_cod(cod, coord, depth):
+    assert parse_jma_coordinate(cod) == coord
+    assert parse_jma_depth(cod) == depth
 
 
-def test_parse_jma_coordinate_returns_none_for_unknown():
-    """空文字列など座標不明の場合は None を返す。"""
-    assert parse_jma_coordinate("") is None
+class _JmaResponse:
+    def __init__(self, data, error=None):
+        self.data = data
+        self.error = error
+
+    def raise_for_status(self):
+        if self.error:
+            raise self.error
+
+    def json(self):
+        return self.data
 
 
-def test_parse_jma_depth_extracts_depth_in_km():
-    """JMAのcodフィールドから深さをkm単位で取り出せる(メートル→km変換、符号反転)。"""
-    assert parse_jma_depth("+37.3+139.1-10000/") == 10
+def test_fetch_seed_earthquakes_returns_newest_rows(monkeypatch):
+    items = [
+        {"at": "2026-07-01T02:03:00+09:00", "anm": "浦河沖", "mag": "5.2",
+         "maxi": "5+", "cod": "+42.1+142.8-10000/"},
+        {"at": "2026-06-30T23:59:00+09:00"},
+        {"at": "2026-06-29T00:00:00+09:00"},
+    ]
+    calls = []
+
+    def fake_get(url, timeout):
+        calls.append((url, timeout))
+        return _JmaResponse(items)
+
+    monkeypatch.setattr(earthquake_source.requests, "get", fake_get)
+
+    assert fetch_seed_earthquakes(2) == [
+        {"time": "07/01 02:03", "anm": "浦河沖", "mag": "5.2", "maxi": "5+",
+         "coord": (42.1, 142.8), "depth": "10"},
+        {"time": "06/30 23:59", "anm": "不明", "mag": "-", "maxi": "-",
+         "coord": None, "depth": "-"},
+    ]
+    assert calls == [(earthquake_source.JMA_LIST_URL, 10)]
 
 
-def test_parse_jma_depth_handles_shallow_depth():
-    """深さ0(ごく浅い)は不明値ではなく0として取り出せる。"""
-    assert parse_jma_depth("+37.3+139.1+0/") == 0
+def test_fetch_seed_earthquakes_propagates_http_error(monkeypatch):
+    monkeypatch.setattr(
+        earthquake_source.requests,
+        "get",
+        lambda url, timeout: _JmaResponse([], requests.HTTPError("503")),
+    )
 
-
-def test_parse_jma_depth_returns_none_when_missing():
-    """深さの数値が無い(第3値欠測)場合はNoneを返す。"""
-    assert parse_jma_depth("+37.3+139.1/") is None
-
-
-def test_parse_jma_depth_returns_none_for_empty_string():
-    """空文字列の場合はNoneを返す。"""
-    assert parse_jma_depth("") is None
-
-
-def test_format_jma_row_includes_depth():
-    """JMAの1件データにdepthキー(km文字列)が追加される。"""
-    item = {
-        "at": "2026-07-11T12:34:00+09:00",
-        "anm": "浦河沖",
-        "mag": 5.2,
-        "maxi": "5+",
-        "cod": "+42.1+142.8-10000/",
-    }
-    row = earthquake_source._format_jma_row(item)
-    assert row["depth"] == "10"
-
-
-def test_format_jma_row_depth_unknown_when_cod_missing_third_value():
-    """codフィールドに深さの数値が無い場合、depthは"-"になる。"""
-    item = {
-        "at": "2026-07-11T12:34:00+09:00",
-        "anm": "浦河沖",
-        "mag": 5.2,
-        "maxi": "5+",
-        "cod": "+42.1+142.8/",
-    }
-    row = earthquake_source._format_jma_row(item)
-    assert row["depth"] == "-"
+    with pytest.raises(requests.HTTPError):
+        fetch_seed_earthquakes(3)
 
 
 @pytest.mark.parametrize(
-    "max_scale,expected",
+    ("max_scale", "expected"),
     [
-        (10, "1"), (40, "4"), (45, "5-"), (50, "5+"),
+        (10, "1"), (20, "2"), (30, "3"), (40, "4"), (45, "5-"), (50, "5+"),
         (55, "6-"), (60, "6+"), (70, "7"), (-1, "-"), (999, "-"),
     ],
 )
 def test_format_max_scale(max_scale, expected):
-    """maxScaleの数値コードが表示用文字列に変換される。"""
     assert format_max_scale(max_scale) == expected
 
 
+def _message(max_scale=50, **hypocenter):
+    base = {"name": "浦河沖", "latitude": 42.1, "longitude": 142.8,
+            "magnitude": 5.2, "depth": 10}
+    base.update(hypocenter)
+    earthquake = {"time": "2026/07/11 12:34:00", "hypocenter": base}
+    if max_scale is not None:
+        earthquake["maxScale"] = max_scale
+    return {"code": 551, "earthquake": earthquake}
+
+
+ROW = {"time": "07/11 12:34", "anm": "浦河沖", "mag": "5.2", "maxi": "5+",
+       "coord": (42.1, 142.8), "depth": "10"}
+
+
 @pytest.mark.parametrize(
-    "depth_km,expected",
-    [(10, "10"), (0, "0"), (50, "50"), (None, "-")],
+    ("message", "changed"),
+    [
+        (_message(), {}),
+        (_message(depth=0), {"depth": "0"}),
+        (_message(depth=-1), {"depth": "-"}),
+        (_message(depth=None), {"depth": "-"}),
+        (_message(magnitude=-1), {"mag": "-"}),
+        (_message(magnitude=None), {"mag": "-"}),
+        (_message(latitude=-200), {"coord": None}),
+        (_message(longitude=-200), {"coord": None}),
+        (_message(latitude=None), {"coord": None}),
+        (_message(max_scale=None), {"maxi": "-"}),
+    ],
 )
-def test_format_depth(depth_km, expected):
-    """深さ(km)が表示用文字列に変換される。Noneは不明値として"-"になる。"""
-    assert format_depth(depth_km) == expected
+def test_normalize_p2pquake_message(message, changed):
+    assert normalize_p2pquake_message(message) == {**ROW, **changed}
 
 
-def test_normalize_p2pquake_message_converts_fields():
-    """P2P地震情報メッセージが行データ形式に変換される。"""
-    message = {
-        "code": 551,
-        "earthquake": {
-            "time": "2026/07/11 12:34:00",
-            "maxScale": 50,
-            "hypocenter": {
-                "name": "浦河沖",
-                "latitude": 42.1,
-                "longitude": 142.8,
-                "magnitude": 5.2,
-                "depth": 10,
-            },
-        },
-    }
+@pytest.mark.parametrize(
+    ("key", "changed"),
+    [("depth", {"depth": "-"}), ("magnitude", {"mag": "-"}), ("latitude", {"coord": None})],
+)
+def test_normalize_p2pquake_message_treats_absent_key_as_unknown(key, changed):
+    message = _message()
+    del message["earthquake"]["hypocenter"][key]
 
-    row = normalize_p2pquake_message(message)
-
-    assert row == {
-        "time": "07/11 12:34",
-        "anm": "浦河沖",
-        "mag": "5.2",
-        "maxi": "5+",
-        "coord": (42.1, 142.8),
-        "depth": "10",
-    }
+    assert normalize_p2pquake_message(message) == {**ROW, **changed}
 
 
-def test_normalize_p2pquake_message_depth_unknown_when_minus_one():
-    """hypocenter.depthが-1(不明)の場合、depthは"-"になる。"""
-    message = {
-        "code": 551,
-        "earthquake": {
-            "time": "2026/07/11 12:34:00",
-            "maxScale": 50,
-            "hypocenter": {
-                "name": "浦河沖",
-                "latitude": 42.1,
-                "longitude": 142.8,
-                "magnitude": 5.2,
-                "depth": -1,
-            },
-        },
-    }
-
-    row = normalize_p2pquake_message(message)
-
-    assert row["depth"] == "-"
-
-
-def test_normalize_p2pquake_message_depth_unknown_when_missing():
-    """hypocenter.depthが無い場合も、depthは"-"になる。"""
-    message = {
-        "code": 551,
-        "earthquake": {
-            "time": "2026/07/11 12:34:00",
-            "maxScale": 50,
-            "hypocenter": {
-                "name": "浦河沖",
-                "latitude": 42.1,
-                "longitude": 142.8,
-                "magnitude": 5.2,
-            },
-        },
-    }
-
-    row = normalize_p2pquake_message(message)
-
-    assert row["depth"] == "-"
-
-
-def test_normalize_p2pquake_message_raises_when_name_missing():
-    """震源名が欠落している場合は NormalizationError を送出する。"""
-    message = {"earthquake": {"time": "2026/07/11 12:34:00", "hypocenter": {}}}
-    with pytest.raises(NormalizationError):
+@pytest.mark.parametrize(
+    ("message", "error_message"),
+    [
+        ({}, "earthquake フィールドがありません。"),
+        ({"earthquake": {"time": "2026/07/11 12:34:00"}}, "震源名または発生時刻がありません。"),
+        ({"earthquake": {"hypocenter": {"name": "浦河沖"}}}, "震源名または発生時刻がありません。"),
+    ],
+)
+def test_normalize_p2pquake_message_requires_fields(message, error_message):
+    with pytest.raises(NormalizationError) as error:
         normalize_p2pquake_message(message)
 
-
-def test_next_backoff_seconds_starts_at_one_and_doubles():
-    """バックオフは1秒から始まり、倍々に増える。"""
-    backoff = 0.0
-    backoff = next_backoff_seconds(backoff)
-    assert backoff == 1.0
-    backoff = next_backoff_seconds(backoff)
-    assert backoff == 2.0
-    backoff = next_backoff_seconds(backoff)
-    assert backoff == 4.0
+    assert str(error.value) == error_message
 
 
-def test_next_backoff_seconds_caps_at_limit():
-    """上限(cap)を超えて増加しない。"""
-    assert next_backoff_seconds(20.0, cap=30.0) == 30.0
-    assert next_backoff_seconds(30.0, cap=30.0) == 30.0
+def test_next_backoff_seconds_doubles_up_to_cap():
+    delays = [0.0]
+    for _ in range(7):
+        delays.append(next_backoff_seconds(delays[-1]))
+
+    assert delays[1:] == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
 
 
 class _FakeWebSocket:
-    """websockets.connect() が返す接続オブジェクトを模したスタブ。
-
-    async with 文(__aenter__/__aexit__)と、async for による非同期イテレーション
-    (__aiter__)の両方に対応する。
-    """
-
     def __init__(self, messages):
-        self._messages = messages
+        self.messages = messages
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, exc_type, exc, tb):
+    async def __aexit__(self, *exc):
         return False
 
-    def __aiter__(self):
-        return self._iter_messages()
-
-    async def _iter_messages(self):
-        for message in self._messages:
+    async def __aiter__(self):
+        for message in self.messages:
             yield message
 
 
-def test_listen_logs_on_successful_connect(monkeypatch, caplog):
-    """WebSocket接続に成功した際にINFOログを出力する。"""
-    message = json.dumps({
-        "code": 551,
-        "earthquake": {
-            "time": "2026/07/11 12:34:00",
-            "maxScale": 50,
-            "hypocenter": {
-                "name": "浦河沖", "latitude": 42.1, "longitude": 142.8, "magnitude": 5.2,
-            },
-        },
-    })
-    fake_ws = _FakeWebSocket([message])
+def _first_row(monkeypatch, connections):
+    """connections を接続順に返し、最初の行と再接続の待機秒数を返す。"""
+    pending = iter(connections)
+    delays = []
 
-    monkeypatch.setattr(earthquake_source.websockets, "connect", lambda url: fake_ws)
+    def connect(url):
+        connection = next(pending)
+        if isinstance(connection, Exception):
+            raise connection
+        return _FakeWebSocket(connection)
 
-    stream = EarthquakeStream()
-    caplog.set_level(logging.INFO)
+    async def fake_sleep(delay):
+        delays.append(delay)
 
-    async def _consume_one():
-        gen = stream.listen()
-        return await gen.__anext__()
+    monkeypatch.setattr(earthquake_source.websockets, "connect", connect)
+    monkeypatch.setattr(earthquake_source.asyncio, "sleep", fake_sleep)
 
-    row = asyncio.run(_consume_one())
+    async def consume():
+        stream = EarthquakeStream().listen()
+        try:
+            return await anext(stream)
+        finally:
+            await stream.aclose()
 
-    assert row["anm"] == "浦河沖"
-    assert any(
-        "WebSocket に接続しました" in record.message for record in caplog.records
-    )
+    return asyncio.run(consume()), delays
 
 
-@pytest.mark.parametrize("bad_message", [
-    json.dumps({"code": 551, "earthquake": {
-        "time": "not-a-time", "hypocenter": {"name": "浦河沖"},
-    }}),
-    json.dumps([1, 2, 3]),
-    json.dumps({"code": 551, "earthquake": {
-        "time": 123, "hypocenter": {"name": "浦河沖"},
-    }}),
-    json.dumps({"code": 551, "earthquake": ["x"]}),
-])
-def test_listen_skips_malformed_message_and_continues(
-    monkeypatch, caplog, bad_message,
-):
-    """不正な time や配列ルートの JSON を受信してもループを継続し、後続を処理する。"""
-    good = json.dumps({
-        "code": 551,
-        "earthquake": {
-            "time": "2026/07/11 12:34:00",
-            "hypocenter": {"name": "浦河沖"},
-        },
-    })
-    fake_ws = _FakeWebSocket([bad_message, good])
-    monkeypatch.setattr(earthquake_source.websockets, "connect", lambda url: fake_ws)
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        "not-json",
+        json.dumps([1, 2, 3]),
+        json.dumps({"code": 552}),
+        json.dumps({"code": 551, "earthquake": ["x"]}),
+        json.dumps({"code": 551, "earthquake": {
+            "time": "not-a-time", "hypocenter": {"name": "浦河沖"}}}),
+        json.dumps({"code": 551, "earthquake": {
+            "time": 123, "hypocenter": {"name": "浦河沖"}}}),
+    ],
+)
+def test_listen_skips_unusable_message_and_continues(monkeypatch, ignored):
+    row, delays = _first_row(monkeypatch, [[ignored, json.dumps(_message())]])
 
-    async def _consume_one():
-        return await EarthquakeStream().listen().__anext__()
+    assert row == ROW
+    assert delays == []
 
-    caplog.set_level(logging.WARNING)
 
-    assert asyncio.run(_consume_one())["anm"] == "浦河沖"
-    assert any(
-        "メッセージの変換に失敗しました" in record.message
-        for record in caplog.records
-    )
+def test_listen_reconnects_with_backoff_and_resets_after_connecting(monkeypatch):
+    row, delays = _first_row(monkeypatch, [
+        OSError("refused"),
+        websockets.exceptions.ConnectionClosedError(None, None),
+        [],  # 正常終了
+        OSError("refused"),
+        [json.dumps(_message())],
+    ])
+
+    assert row == ROW
+    assert delays == [1.0, 2.0, 1.0, 2.0]

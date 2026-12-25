@@ -21,7 +21,7 @@ python3 -m venv .venv
 docker compose up --build -d   # .env に DOT_APP_API_TOKEN と DOT_DEVICE_ID が必要
 ```
 
-テストは `pytest.ini` の `pythonpath = src` により `src/` 配下のモジュールを直接 import する。
+テストは `pytest.ini` の `pythonpath = src` により `src/` 配下のモジュールを直接 import する。CI では `.github/workflows/docker.yml` の `test` job が pytest を実行し、失敗すると PR はマージできず、release もされない。
 
 ## アーキテクチャ
 

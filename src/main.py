@@ -27,16 +27,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 
-def should_push(last_push_at: float | None, now: float, min_interval_sec: int) -> bool:
-    """直前pushからmin_interval_sec秒以上経過していればTrueを返す。
-
-    まだ一度もpushしていない(last_push_atがNone)場合は常にTrue。
-    """
-    if last_push_at is None:
-        return True
-    return (now - last_push_at) >= min_interval_sec
-
-
 # リトライ回数・待機時間を可変にする要望がないため、
 # 環境変数化せずハードコードする。
 PUSH_IMAGE_BACKOFF_SEC: tuple[int, ...] = (1, 2)
