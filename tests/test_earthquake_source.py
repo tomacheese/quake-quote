@@ -4,7 +4,7 @@ import json
 
 import pytest
 import requests
-import websockets
+import websockets.exceptions
 
 import earthquake_source
 from earthquake_source import (
@@ -123,6 +123,17 @@ ROW = {"time": "07/11 12:34", "anm": "浦河沖", "mag": "5.2", "maxi": "5+",
     ],
 )
 def test_normalize_p2pquake_message(message, changed):
+    assert normalize_p2pquake_message(message) == {**ROW, **changed}
+
+
+@pytest.mark.parametrize(
+    ("key", "changed"),
+    [("depth", {"depth": "-"}), ("magnitude", {"mag": "-"}), ("latitude", {"coord": None})],
+)
+def test_normalize_p2pquake_message_treats_absent_key_as_unknown(key, changed):
+    message = _message()
+    del message["earthquake"]["hypocenter"][key]
+
     assert normalize_p2pquake_message(message) == {**ROW, **changed}
 
 

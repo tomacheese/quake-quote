@@ -1,4 +1,4 @@
-"""render.py のレイアウト計算に関するテスト(実機フォント非依存)。"""
+"""render.py のレイアウトと描画のテスト(render_image には IPA フォントが必要)。"""
 import base64
 import io
 

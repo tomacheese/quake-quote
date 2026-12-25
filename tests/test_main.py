@@ -266,6 +266,7 @@ def test_main_skips_sentry_without_dsn(env, monkeypatch):
 
 def test_main_exits_with_1_on_config_error(env, monkeypatch):
     monkeypatch.delenv("DOT_DEVICE_ID")
+    monkeypatch.setattr(main.asyncio, "run", lambda coro: coro.close())
 
     with pytest.raises(SystemExit) as error:
         main.main()
